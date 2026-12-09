@@ -91,19 +91,24 @@
     };
 
     // Utility API Call (Robust Connection & Fallback Retry)
-    async function apiCall(method, path, body = null) {
+    let resolvedApiBaseUrl = null;
+
+    async function apiCall(method, path, body = null, signal = null) {
         const options = {
             method,
             headers: { "Content-Type": "application/json; charset=UTF-8" }
         };
         if (body) options.body = JSON.stringify(body);
+        if (signal) options.signal = signal;
 
         let response = null;
-        const targetUrls = [
-            `${API_BASE_URL}${path}`,
-            `http://localhost:5190${path}`,
-            `http://127.0.0.1:5190${path}`
-        ];
+        const targetUrls = resolvedApiBaseUrl
+            ? [`${resolvedApiBaseUrl}${path}`]
+            : [
+                `${API_BASE_URL}${path}`,
+                `http://localhost:5190${path}`,
+                `http://127.0.0.1:5190${path}`
+            ];
 
         // Deduplicate target URLs
         const uniqueUrls = Array.from(new Set(targetUrls));
@@ -111,8 +116,16 @@
         for (const url of uniqueUrls) {
             try {
                 response = await fetch(url, options);
-                if (response) break;
+                if (response) {
+                    if (!resolvedApiBaseUrl && url.endsWith(path)) {
+                        resolvedApiBaseUrl = url.slice(0, url.length - path.length);
+                    }
+                    break;
+                }
             } catch (err) {
+                if (err && err.name === "AbortError") {
+                    return { status: "aborted", aborted: true };
+                }
                 // Continue to fallback URL if connection fails
             }
         }
@@ -281,8 +294,23 @@
         const [revenueStats, setRevenueStats] = useState({ totalRevenue: 0, todayCount: 0, videoCount: 0, inPersonCount: 0, weeklyRevenues: {} });
 
         const [serverStatus, setServerStatus] = useState(false);
+        const [isRefreshing, setIsRefreshing] = useState(false);
         const [selectedDoctorForBookingId, setSelectedDoctorForBookingId] = useState("doc_1");
         const [searchInitialSpecialty, setSearchInitialSpecialty] = useState(null);
+
+        const loadAbortControllerRef = useRef(null);
+        const authSessionRef = useRef({
+            isAuthenticated,
+            userRole,
+            patientId: currentPatient.id,
+            doctorId: doctorProfile.id
+        });
+        authSessionRef.current = {
+            isAuthenticated,
+            userRole,
+            patientId: currentPatient.id,
+            doctorId: doctorProfile.id
+        };
 
         const [popupConfig, setPopupConfig] = useState({ isOpen: false, title: "", message: "", icon: "fa-circle-info", iconColor: "text-teal-600", confirmText: "OK", cancelText: null, onConfirm: null, isDanger: false });
 
@@ -294,8 +322,10 @@
 
         // Ping Server
         useEffect(() => {
+            const controller = new AbortController();
             async function checkPing() {
-                const res = await apiCall("GET", "/api/ping");
+                const res = await apiCall("GET", "/api/ping", null, controller.signal);
+                if (controller.signal.aborted) return;
                 if (res && res.status === "success") {
                     setServerStatus(true);
                 } else {
@@ -303,135 +333,222 @@
                 }
             }
             checkPing();
+            return () => controller.abort();
         }, []);
 
+        const normalizeDoctorsList = (list) => list.map(d => ({
+            ...d,
+            id: d.id || d.Id || "",
+            userId: d.user_id || d.userId || "",
+            name: d.name || d.full_name || d.FullName || "Dr. Médecin",
+            specialtyName: d.specialty_name || d.specialtyName || d.specialty || "Médecine Générale",
+            orderNumber: d.order_number || d.orderNumber || "TN-1000",
+            governorate: d.governorate || d.Governorate || "Tunis",
+            delegation: d.delegation || d.Delegation || "Centre",
+            bio: d.bio || d.Bio || "Spécialiste diplômé.",
+            priceDt: d.price_dt !== undefined ? d.price_dt : (d.priceDt !== undefined ? d.priceDt : 60),
+            rating: d.rating !== undefined ? d.rating : 4.9,
+            reviewCount: d.review_count !== undefined ? d.review_count : (d.reviewCount !== undefined ? d.reviewCount : 30),
+            offersInPerson: d.offers_in_person !== undefined ? Boolean(d.offers_in_person) : (d.offersInPerson !== undefined ? Boolean(d.offersInPerson) : true),
+            offersTeleconsultation: d.offers_teleconsultation !== undefined ? Boolean(d.offers_teleconsultation) : (d.offersTeleconsultation !== undefined ? Boolean(d.offersTeleconsultation) : false),
+            isFavorite: Boolean(d.is_favorite || d.isFavorite)
+        }));
+
         const loadAllData = async () => {
-            const docRes = await apiCall("GET", "/api/doctors");
-            if (docRes && docRes.doctors) {
-                const normalizedDocs = docRes.doctors.map(d => ({
-                    ...d,
-                    id: d.id || d.Id || "",
-                    userId: d.user_id || d.userId || "",
-                    name: d.name || d.full_name || d.FullName || "Dr. Médecin",
-                    specialtyName: d.specialty_name || d.specialtyName || d.specialty || "Médecine Générale",
-                    orderNumber: d.order_number || d.orderNumber || "TN-1000",
-                    governorate: d.governorate || d.Governorate || "Tunis",
-                    delegation: d.delegation || d.Delegation || "Centre",
-                    bio: d.bio || d.Bio || "Spécialiste diplômé.",
-                    priceDt: d.price_dt !== undefined ? d.price_dt : (d.priceDt !== undefined ? d.priceDt : 60),
-                    rating: d.rating !== undefined ? d.rating : 4.9,
-                    reviewCount: d.review_count !== undefined ? d.review_count : (d.reviewCount !== undefined ? d.reviewCount : 30),
-                    offersInPerson: d.offers_in_person !== undefined ? Boolean(d.offers_in_person) : (d.offersInPerson !== undefined ? Boolean(d.offersInPerson) : true),
-                    offersTeleconsultation: d.offers_teleconsultation !== undefined ? Boolean(d.offers_teleconsultation) : (d.offersTeleconsultation !== undefined ? Boolean(d.offersTeleconsultation) : false),
-                    isFavorite: Boolean(d.is_favorite || d.isFavorite)
-                }));
-                setDoctors(normalizedDocs);
+            const session = authSessionRef.current;
+            if (!session.isAuthenticated) return;
 
-                if (userRole === "DOCTOR") {
-                    const currentDoc = normalizedDocs.find(d => d.id === doctorProfile.id || d.userId === doctorProfile.userId || d.id === "doc_1") || normalizedDocs[0];
-                    if (currentDoc) {
-                        setDoctorProfile(prev => ({
-                            ...prev,
-                            id: currentDoc.id || prev.id,
-                            name: currentDoc.name || prev.name,
-                            specialtyName: currentDoc.specialtyName || prev.specialtyName,
-                            orderNumber: currentDoc.orderNumber || prev.orderNumber,
-                            governorate: currentDoc.governorate || prev.governorate,
-                            delegation: currentDoc.delegation || prev.delegation,
-                            bio: currentDoc.bio || prev.bio,
-                            priceDt: currentDoc.priceDt !== undefined ? currentDoc.priceDt : prev.priceDt,
-                            rating: currentDoc.rating !== undefined ? currentDoc.rating : prev.rating,
-                            reviewCount: currentDoc.reviewCount !== undefined ? currentDoc.reviewCount : prev.reviewCount,
-                            offersInPerson: currentDoc.offersInPerson !== undefined ? currentDoc.offersInPerson : prev.offersInPerson,
-                            offersTeleconsultation: currentDoc.offersTeleconsultation !== undefined ? currentDoc.offersTeleconsultation : prev.offersTeleconsultation,
-                            subscriptionExpiryDate: currentDoc.subscription_expiry_date || currentDoc.subscriptionExpiryDate || prev.subscriptionExpiryDate || "02/11/2027"
-                        }));
+            if (loadAbortControllerRef.current) {
+                loadAbortControllerRef.current.abort();
+            }
+            const controller = new AbortController();
+            loadAbortControllerRef.current = controller;
+            const signal = controller.signal;
+
+            const role = session.userRole;
+            const patientId = session.patientId || "pat_1";
+            const doctorId = session.doctorId || "doc_1";
+            const activeUserId = role === "DOCTOR" ? doctorId : patientId;
+
+            setIsRefreshing(true);
+            try {
+                if (role === "DOCTOR") {
+                    const [
+                        docRes,
+                        aptRes,
+                        docMedRes,
+                        recRes,
+                        notifRes,
+                        msgRes,
+                        schedRes,
+                        vacRes,
+                        revRes
+                    ] = await Promise.all([
+                        apiCall("GET", "/api/doctors", null, signal),
+                        apiCall("GET", "/api/appointments", null, signal),
+                        apiCall("GET", `/api/medical_documents?doctorId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/consultation_records?doctorId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/notifications?userId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/chat_messages?userId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/doctor_schedule?doctorId=${doctorId}`, null, signal),
+                        apiCall("GET", `/api/doctor_vacations?doctorId=${doctorId}`, null, signal),
+                        apiCall("GET", `/api/doctor_revenue_stats?doctorId=${doctorId}`, null, signal)
+                    ]);
+
+                    if (signal.aborted || !authSessionRef.current.isAuthenticated) return;
+
+                    if (docRes && docRes.doctors) {
+                        const normalizedDocs = normalizeDoctorsList(docRes.doctors);
+                        setDoctors(normalizedDocs);
+
+                        const currentDoc = normalizedDocs.find(d => d.id === doctorId || d.userId === doctorProfile.userId || d.id === "doc_1") || normalizedDocs[0];
+                        if (currentDoc) {
+                            setDoctorProfile(prev => ({
+                                ...prev,
+                                id: currentDoc.id || prev.id,
+                                name: currentDoc.name || prev.name,
+                                specialtyName: currentDoc.specialtyName || prev.specialtyName,
+                                orderNumber: currentDoc.orderNumber || prev.orderNumber,
+                                governorate: currentDoc.governorate || prev.governorate,
+                                delegation: currentDoc.delegation || prev.delegation,
+                                bio: currentDoc.bio || prev.bio,
+                                priceDt: currentDoc.priceDt !== undefined ? currentDoc.priceDt : prev.priceDt,
+                                rating: currentDoc.rating !== undefined ? currentDoc.rating : prev.rating,
+                                reviewCount: currentDoc.reviewCount !== undefined ? currentDoc.reviewCount : prev.reviewCount,
+                                offersInPerson: currentDoc.offersInPerson !== undefined ? currentDoc.offersInPerson : prev.offersInPerson,
+                                offersTeleconsultation: currentDoc.offersTeleconsultation !== undefined ? currentDoc.offersTeleconsultation : prev.offersTeleconsultation,
+                                subscriptionExpiryDate: currentDoc.subscription_expiry_date || currentDoc.subscriptionExpiryDate || prev.subscriptionExpiryDate || "02/11/2027"
+                            }));
+                        }
                     }
+
+                    if (aptRes && aptRes.appointments) setAppointments(aptRes.appointments);
+                    if (docMedRes && docMedRes.documents) setMedicalDocs(docMedRes.documents);
+                    if (recRes && recRes.records) setConsultationRecords(recRes.records);
+                    if (notifRes && notifRes.notifications) setNotifications(notifRes.notifications);
+                    if (msgRes && msgRes.messages) setChatMessages(msgRes.messages);
+                    if (schedRes && schedRes.schedules) setDoctorSchedule(schedRes.schedules);
+                    if (vacRes && vacRes.vacations) setDoctorVacations(vacRes.vacations);
+                    if (revRes && revRes.totalRevenue !== undefined) setRevenueStats(revRes);
+                } else {
+                    const [
+                        docRes,
+                        patRes,
+                        aptRes,
+                        docMedRes,
+                        recRes,
+                        hmRes,
+                        notifRes,
+                        msgRes,
+                        relRes
+                    ] = await Promise.all([
+                        apiCall("GET", "/api/doctors", null, signal),
+                        apiCall("GET", `/api/patient?patientId=${patientId}`, null, signal),
+                        apiCall("GET", `/api/appointments?patientId=${patientId}`, null, signal),
+                        apiCall("GET", `/api/medical_documents?patientId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/consultation_records?patientId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/health_metrics?patientId=${patientId}`, null, signal),
+                        apiCall("GET", `/api/notifications?userId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/chat_messages?userId=${activeUserId}`, null, signal),
+                        apiCall("GET", `/api/relatives?patientId=${patientId}`, null, signal)
+                    ]);
+
+                    if (signal.aborted || !authSessionRef.current.isAuthenticated) return;
+
+                    if (docRes && docRes.doctors) {
+                        setDoctors(normalizeDoctorsList(docRes.doctors));
+                    }
+
+                    if (patRes && patRes.patient) {
+                        const pObj = patRes.patient;
+                        setCurrentPatient(prev => ({
+                            ...prev,
+                            id: pObj.id || prev.id,
+                            userId: pObj.user_id || prev.userId,
+                            name: pObj.full_name || prev.name,
+                            phone: pObj.phone || prev.phone,
+                            governorate: pObj.governorate || prev.governorate,
+                            delegation: pObj.delegation || prev.delegation,
+                            birthDate: pObj.birth_date || pObj.birthDate || prev.birthDate,
+                            gender: pObj.gender || prev.gender,
+                            bloodType: pObj.blood_type || pObj.bloodType || prev.bloodType,
+                            allergies: pObj.allergies !== undefined ? pObj.allergies : prev.allergies,
+                            antecedents: pObj.antecedents !== undefined ? pObj.antecedents : prev.antecedents,
+                            relatives: (relRes && relRes.relatives) ? relRes.relatives : prev.relatives
+                        }));
+                    } else if (relRes && relRes.relatives) {
+                        setCurrentPatient(prev => ({ ...prev, relatives: relRes.relatives }));
+                    }
+
+                    if (aptRes && aptRes.appointments) setAppointments(aptRes.appointments);
+                    if (docMedRes && docMedRes.documents) setMedicalDocs(docMedRes.documents);
+                    if (recRes && recRes.records) setConsultationRecords(recRes.records);
+                    if (hmRes && hmRes.metrics) setHealthMetrics(hmRes.metrics);
+                    if (notifRes && notifRes.notifications) setNotifications(notifRes.notifications);
+                    if (msgRes && msgRes.messages) setChatMessages(msgRes.messages);
                 }
-            }
-
-            if (userRole === "PATIENT") {
-                const patRes = await apiCall("GET", `/api/patient?patientId=${currentPatient.id}`);
-                if (patRes && patRes.patient) {
-                    const pObj = patRes.patient;
-                    setCurrentPatient(prev => ({
-                        ...prev,
-                        id: pObj.id || prev.id,
-                        userId: pObj.user_id || prev.userId,
-                        name: pObj.full_name || prev.name,
-                        phone: pObj.phone || prev.phone,
-                        governorate: pObj.governorate || prev.governorate,
-                        delegation: pObj.delegation || prev.delegation,
-                        birthDate: pObj.birth_date || pObj.birthDate || prev.birthDate,
-                        gender: pObj.gender || prev.gender,
-                        bloodType: pObj.blood_type || pObj.bloodType || prev.bloodType,
-                        allergies: pObj.allergies !== undefined ? pObj.allergies : prev.allergies,
-                        antecedents: pObj.antecedents !== undefined ? pObj.antecedents : prev.antecedents
-                    }));
+            } finally {
+                if (!signal.aborted) {
+                    setIsRefreshing(false);
                 }
-            }
-
-            const activeUserId = userRole === "DOCTOR" ? (doctorProfile.id || "doc_1") : (currentPatient.id || "pat_1");
-
-            const aptRes = await apiCall("GET", userRole === "DOCTOR" ? `/api/appointments` : `/api/appointments?patientId=${currentPatient.id}`);
-            if (aptRes && aptRes.appointments) setAppointments(aptRes.appointments);
-
-            if (userRole === "DOCTOR") {
-                const docMedRes = await apiCall("GET", `/api/medical_documents?doctorId=${activeUserId}`);
-                if (docMedRes && docMedRes.documents) setMedicalDocs(docMedRes.documents);
-
-                const recRes = await apiCall("GET", `/api/consultation_records?doctorId=${activeUserId}`);
-                if (recRes && recRes.records) setConsultationRecords(recRes.records);
-            } else {
-                const docMedRes = await apiCall("GET", `/api/medical_documents?patientId=${activeUserId}`);
-                if (docMedRes && docMedRes.documents) setMedicalDocs(docMedRes.documents);
-
-                const recRes = await apiCall("GET", `/api/consultation_records?patientId=${activeUserId}`);
-                if (recRes && recRes.records) setConsultationRecords(recRes.records);
-            }
-
-            const hmRes = await apiCall("GET", `/api/health_metrics?patientId=${currentPatient.id}`);
-            if (hmRes && hmRes.metrics) setHealthMetrics(hmRes.metrics);
-
-            const notifRes = await apiCall("GET", `/api/notifications?userId=${activeUserId}`);
-            if (notifRes && notifRes.notifications) setNotifications(notifRes.notifications);
-
-            const msgRes = await apiCall("GET", `/api/chat_messages?userId=${activeUserId}`);
-            if (msgRes && msgRes.messages) setChatMessages(msgRes.messages);
-
-            const docIdToUse = (userRole === "DOCTOR" ? (doctorProfile.id || "doc_1") : "doc_1");
-
-            const schedRes = await apiCall("GET", `/api/doctor_schedule?doctorId=${docIdToUse}`);
-            if (schedRes && schedRes.schedules) setDoctorSchedule(schedRes.schedules);
-
-            const vacRes = await apiCall("GET", `/api/doctor_vacations?doctorId=${docIdToUse}`);
-            if (vacRes && vacRes.vacations) setDoctorVacations(vacRes.vacations);
-
-            const revRes = await apiCall("GET", `/api/doctor_revenue_stats?doctorId=${docIdToUse}`);
-            if (revRes && revRes.totalRevenue !== undefined) setRevenueStats(revRes);
-
-            const relRes = await apiCall("GET", `/api/relatives?patientId=${currentPatient.id}`);
-            if (relRes && relRes.relatives) {
-                setCurrentPatient(prev => ({ ...prev, relatives: relRes.relatives }));
             }
         };
 
         useEffect(() => {
             if (isAuthenticated) {
                 loadAllData();
-                const interval = setInterval(loadAllData, 3000);
-                return () => clearInterval(interval);
             }
+            return () => {
+                if (loadAbortControllerRef.current) {
+                    loadAbortControllerRef.current.abort();
+                    loadAbortControllerRef.current = null;
+                }
+            };
         }, [isAuthenticated, userRole]);
 
+        const handleLogout = () => {
+            if (loadAbortControllerRef.current) {
+                loadAbortControllerRef.current.abort();
+                loadAbortControllerRef.current = null;
+            }
+            authSessionRef.current = {
+                isAuthenticated: false,
+                userRole: "PATIENT",
+                patientId: INITIAL_PATIENT.id,
+                doctorId: INITIAL_DOCTOR.id
+            };
+            setIsAuthenticated(false);
+            setIsRefreshing(false);
+            setCurrentPatient(INITIAL_PATIENT);
+            setDoctorProfile(INITIAL_DOCTOR);
+            setDoctors([INITIAL_DOCTOR]);
+            setAppointments([]);
+            setMedicalDocs([]);
+            setHealthMetrics([]);
+            setNotifications([]);
+            setChatMessages([]);
+            setDoctorSchedule([]);
+            setDoctorVacations([]);
+            setConsultationRecords([]);
+            setRevenueStats({ totalRevenue: 0, todayCount: 0, videoCount: 0, inPersonCount: 0, weeklyRevenues: {} });
+        };
+
         const handleLoginSuccess = (userObj, role) => {
+            const nextPatientId = (role === "PATIENT" && userObj) ? (userObj.patient_id || userObj.id || "pat_1") : INITIAL_PATIENT.id;
+            const nextDoctorId = (role === "DOCTOR" && userObj) ? (userObj.doctor_id || "doc_1") : INITIAL_DOCTOR.id;
+            authSessionRef.current = {
+                isAuthenticated: true,
+                userRole: role,
+                patientId: nextPatientId,
+                doctorId: nextDoctorId
+            };
             setIsAuthenticated(true);
             setUserRole(role);
             if (userObj) {
                 if (role === "PATIENT") {
                     setCurrentPatient(prev => ({
                         ...prev,
-                        id: userObj.patient_id || userObj.id || "pat_1",
+                        id: nextPatientId,
                         userId: userObj.id || "u_pat_1",
                         name: userObj.full_name || "Amine Ben Ammor",
                         phone: userObj.phone || "+216 98 123 456",
@@ -447,7 +564,7 @@
                 } else {
                     setDoctorProfile(prev => ({
                         ...prev,
-                        id: userObj.doctor_id || "doc_1",
+                        id: nextDoctorId,
                         userId: userObj.id || "u_doc_1",
                         name: userObj.full_name || "Dr. Médecin",
                         specialtyName: userObj.specialty_name || "Cardiologie",
@@ -476,7 +593,7 @@
                     case "search":
                         return <DoctorSearchPage doctors={doctors} initialSpecialty={searchInitialSpecialty} onSelectDoctor={(docId) => { setSelectedDoctorForBookingId(docId); setCurrentTab("booking"); }} />;
                     case "booking":
-                        return <DoctorBookingPage doctorId={selectedDoctorForBookingId} doctors={doctors} currentPatient={currentPatient} medicalDocs={medicalDocs} appointments={appointments} onBookingSuccess={() => { showPopup("Rendez-vous réservé !", "Votre demande de consultation a été transmise avec succès au médecin."); setCurrentTab("appointments"); }} onBack={() => setCurrentTab("search")} showPopup={showPopup} />;
+                        return <DoctorBookingPage doctorId={selectedDoctorForBookingId} doctors={doctors} currentPatient={currentPatient} medicalDocs={medicalDocs} appointments={appointments} onBookingSuccess={() => { loadAllData(); showPopup("Rendez-vous réservé !", "Votre demande de consultation a été transmise avec succès au médecin."); setCurrentTab("appointments"); }} onBack={() => setCurrentTab("search")} showPopup={showPopup} />;
                     case "appointments":
                         return <PatientAppointmentsPage appointments={appointments} consultationRecords={consultationRecords} onNavigateToSearch={() => setCurrentTab("search")} onRefresh={loadAllData} showPopup={showPopup} />;
                     case "dossier":
@@ -486,7 +603,7 @@
                     case "notifs":
                         return <NotificationsPage notifications={notifications} userId={currentPatient.id} onRefresh={loadAllData} showPopup={showPopup} />;
                     case "profile":
-                        return <PatientProfilePage currentPatient={currentPatient} setCurrentPatient={setCurrentPatient} onLogout={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", () => setIsAuthenticated(false))} onRefresh={loadAllData} showPopup={showPopup} />;
+                        return <PatientProfilePage currentPatient={currentPatient} setCurrentPatient={setCurrentPatient} onLogout={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", handleLogout)} onRefresh={loadAllData} showPopup={showPopup} />;
                     default:
                         return <PatientHomePage currentPatient={currentPatient} doctors={doctors} appointments={appointments} healthMetrics={healthMetrics} medicalDocs={medicalDocs} consultationRecords={consultationRecords} onNavigateToSearch={(spec) => { setSearchInitialSpecialty(spec); setCurrentTab("search"); }} onNavigateToDoctorBooking={(id) => { setSelectedDoctorForBookingId(id); setCurrentTab("booking"); }} onNavigateToTab={(tab) => setCurrentTab(tab)} onRefresh={loadAllData} showPopup={showPopup} />;
                 }
@@ -506,7 +623,7 @@
                     case "notifs":
                         return <NotificationsPage notifications={notifications} userId={doctorProfile.id} onRefresh={loadAllData} showPopup={showPopup} />;
                     case "profile":
-                        return <DoctorProfilePage doctorProfile={doctorProfile} onLogout={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", () => setIsAuthenticated(false))} onRefresh={loadAllData} showPopup={showPopup} />;
+                        return <DoctorProfilePage doctorProfile={doctorProfile} onLogout={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", handleLogout)} onRefresh={loadAllData} showPopup={showPopup} />;
                     default:
                         return <DoctorHomePage doctorProfile={doctorProfile} appointments={appointments} revenueStats={revenueStats} onRefresh={loadAllData} />;
                 }
@@ -614,7 +731,7 @@
                         </div>
 
                         <button
-                            onClick={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", () => setIsAuthenticated(false))}
+                            onClick={() => showPopup("Se déconnecter ?", "Voulez-vous vraiment fermer votre session ?", "fa-arrow-right-from-bracket", true, "Oui, Déconnexion", "Annuler", handleLogout)}
                             className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-bold transition-all"
                         >
                             <i className="fa-solid fa-arrow-right-from-bracket"></i>
@@ -633,6 +750,16 @@
                         </div>
 
                         <div className="flex items-center gap-4">
+                            {/* Manual Refresh Button */}
+                            <button
+                                onClick={loadAllData}
+                                disabled={isRefreshing}
+                                className="w-10 h-10 rounded-full bg-slate-100 hover:bg-teal-50 hover:text-teal-600 flex items-center justify-center text-slate-600 transition-all disabled:opacity-60"
+                                title="Actualiser les données"
+                            >
+                                <i className={`fa-solid fa-arrows-rotate text-sm ${isRefreshing ? "animate-spin text-teal-600" : ""}`}></i>
+                            </button>
+
                             {/* Messenger Chat Button Header Badge */}
                             <button
                                 onClick={() => setCurrentTab("chat")}
@@ -1578,6 +1705,7 @@
 
     function HealthMetricsChart({ metrics = [] }) {
         const canvasRef = useRef(null);
+        const chartInstanceRef = useRef(null);
         const [metricType, setMetricType] = useState("HEART_RATE");
 
         const filtered = (metrics || []).filter(m => m.metric_type === metricType || m.metricType === metricType);
@@ -1585,11 +1713,17 @@
         const labels = filtered.map(m => (m.recorded_date || m.recordedDate || "").slice(0, 10)).reverse();
 
         useEffect(() => {
-            if (!canvasRef.current || filtered.length === 0) return;
+            if (!canvasRef.current || filtered.length === 0) {
+                if (chartInstanceRef.current) {
+                    chartInstanceRef.current.destroy();
+                    chartInstanceRef.current = null;
+                }
+                return;
+            }
             const ctx = canvasRef.current.getContext("2d");
-            if (window.myChart) window.myChart.destroy();
+            if (chartInstanceRef.current) chartInstanceRef.current.destroy();
 
-            window.myChart = new Chart(ctx, {
+            chartInstanceRef.current = new Chart(ctx, {
                 type: 'line',
                 data: {
                     labels: labels,
@@ -1610,6 +1744,13 @@
                     scales: { y: { beginAtZero: false } }
                 }
             });
+
+            return () => {
+                if (chartInstanceRef.current) {
+                    chartInstanceRef.current.destroy();
+                    chartInstanceRef.current = null;
+                }
+            };
         }, [metrics, metricType]);
 
         return (
@@ -3317,12 +3458,18 @@ Authentification : Signé et certifié numériquement via TabibConnect
             return found || partnerList[0];
         }, [selectedPartnerId, partnerList]);
 
-        // Mark chat as read when selecting partner
+        const selectedPartnerKey = selectedPartner ? selectedPartner.id : null;
+        const attemptedMarkReadRef = useRef(new Set());
+
+        // Mark chat as read once when selecting a partner
         useEffect(() => {
-            if (selectedPartner && currentUserId) {
-                apiCall("POST", "/api/mark_chat_read", { userId: currentUserId, partnerId: selectedPartner.id });
-            }
-        }, [selectedPartner, currentUserId]);
+            if (!selectedPartnerKey || !currentUserId) return;
+            const markKey = `${currentUserId}:${selectedPartnerKey}`;
+            if (attemptedMarkReadRef.current.has(markKey)) return;
+            attemptedMarkReadRef.current.add(markKey);
+
+            apiCall("POST", "/api/mark_chat_read", { userId: currentUserId, partnerId: selectedPartnerKey });
+        }, [selectedPartnerKey, currentUserId]);
 
         // Message History for Selected Partner
         const activeMessages = useMemo(() => {
@@ -3945,6 +4092,7 @@ Authentification : Signé et certifié numériquement via TabibConnect
     // 1. REVENUE LINE CHART COMPONENT (COURBE DES REVENUS DES 7 DERNIERS JOURS PAR DATE)
     function DoctorRevenueChart({ revenueStats, appointments }) {
         const canvasRef = useRef(null);
+        const chartInstanceRef = useRef(null);
 
         // Generate dynamic date objects for the last 7 days (e.g. 16/02, 17/02, ..., 22/02)
         const last7Days = useMemo(() => {
@@ -3991,12 +4139,12 @@ Authentification : Signé et certifié numériquement via TabibConnect
             if (!canvasRef.current) return;
             const ctx = canvasRef.current.getContext("2d");
 
-            if (window.doctorRevenueChartInstance) {
-                window.doctorRevenueChartInstance.data.labels = dayLabels;
-                window.doctorRevenueChartInstance.data.datasets[0].data = dataValues;
-                window.doctorRevenueChartInstance.update('none');
+            if (chartInstanceRef.current) {
+                chartInstanceRef.current.data.labels = dayLabels;
+                chartInstanceRef.current.data.datasets[0].data = dataValues;
+                chartInstanceRef.current.update('none');
             } else {
-                window.doctorRevenueChartInstance = new Chart(ctx, {
+                chartInstanceRef.current = new Chart(ctx, {
                     type: 'line',
                     data: {
                         labels: dayLabels,
@@ -4046,6 +4194,15 @@ Authentification : Signé et certifié numériquement via TabibConnect
             }
         }, [JSON.stringify(dayLabels), JSON.stringify(dataValues)]);
 
+        useEffect(() => {
+            return () => {
+                if (chartInstanceRef.current) {
+                    chartInstanceRef.current.destroy();
+                    chartInstanceRef.current = null;
+                }
+            };
+        }, []);
+
         return (
             <div className="h-64 w-full">
                 <canvas ref={canvasRef}></canvas>
@@ -4056,6 +4213,7 @@ Authentification : Signé et certifié numériquement via TabibConnect
     // 2. NEW BAR CHART COMPONENT: RENDEZ-VOUS PAR STATUT DES 7 DERNIERS JOURS (100% DYNAMIQUE BDD)
     function AppointmentStatus7DaysBarChart({ appointments }) {
         const canvasRef = useRef(null);
+        const chartInstanceRef = useRef(null);
 
         const last7DaysStrings = useMemo(() => {
             const list = [];
@@ -4092,11 +4250,11 @@ Authentification : Signé et certifié numériquement via TabibConnect
             if (!canvasRef.current) return;
             const ctx = canvasRef.current.getContext("2d");
 
-            if (window.doctorStatusBarChartInstance) {
-                window.doctorStatusBarChartInstance.data.datasets[0].data = dataValues;
-                window.doctorStatusBarChartInstance.update('none');
+            if (chartInstanceRef.current) {
+                chartInstanceRef.current.data.datasets[0].data = dataValues;
+                chartInstanceRef.current.update('none');
             } else {
-                window.doctorStatusBarChartInstance = new Chart(ctx, {
+                chartInstanceRef.current = new Chart(ctx, {
                     type: 'bar',
                     data: {
                         labels: ['Confirmés 🟢', 'En attente 🟡', 'Terminés 🔵', 'Annulés/Refusés 🔴'],
@@ -4140,6 +4298,15 @@ Authentification : Signé et certifié numériquement via TabibConnect
             }
         }, [JSON.stringify(dataValues)]);
 
+        useEffect(() => {
+            return () => {
+                if (chartInstanceRef.current) {
+                    chartInstanceRef.current.destroy();
+                    chartInstanceRef.current = null;
+                }
+            };
+        }, []);
+
         return (
             <div className="h-64 w-full">
                 <canvas ref={canvasRef}></canvas>
@@ -4150,6 +4317,7 @@ Authentification : Signé et certifié numériquement via TabibConnect
     // 3. APPOINTMENT STATUS DOUGHNUT CHART COMPONENT (GRAPHIQUE BEIGNET DES STATUTS)
     function AppointmentStatusDoughnutChart({ appointments }) {
         const canvasRef = useRef(null);
+        const chartInstanceRef = useRef(null);
 
         const confirmedCount = (appointments || []).filter(a => a && a.status === "CONFIRMED").length;
         const pendingCount = (appointments || []).filter(a => a && a.status === "PENDING").length;
@@ -4167,11 +4335,11 @@ Authentification : Signé et certifié numériquement via TabibConnect
             if (!canvasRef.current) return;
             const ctx = canvasRef.current.getContext("2d");
 
-            if (window.doctorStatusChartInstance) {
-                window.doctorStatusChartInstance.data.datasets[0].data = dataValues;
-                window.doctorStatusChartInstance.update('none');
+            if (chartInstanceRef.current) {
+                chartInstanceRef.current.data.datasets[0].data = dataValues;
+                chartInstanceRef.current.update('none');
             } else {
-                window.doctorStatusChartInstance = new Chart(ctx, {
+                chartInstanceRef.current = new Chart(ctx, {
                     type: 'doughnut',
                     data: {
                         labels: ['Confirmés', 'En attente', 'Terminés', 'Annulés/Refusés'],
@@ -4197,6 +4365,15 @@ Authentification : Signé et certifié numériquement via TabibConnect
                 });
             }
         }, [JSON.stringify(dataValues)]);
+
+        useEffect(() => {
+            return () => {
+                if (chartInstanceRef.current) {
+                    chartInstanceRef.current.destroy();
+                    chartInstanceRef.current = null;
+                }
+            };
+        }, []);
 
         return (
             <div className="h-64 w-full">

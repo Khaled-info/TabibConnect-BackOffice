@@ -1,0 +1,14 @@
+.git
+.gitignore
+.vs
+.vscode
+.agents
+**/bin/
+**/obj/
+**/out/
+**/*.user
+**/*.suo
+README.md
+docker-compose.yml
+Dockerfile
+.dockerignore
